@@ -454,3 +454,226 @@ describe('htmlResponseError', () => {
     ).toMatch(/authentication proxy/)
   })
 })
+
+// ---------------------------------------------------------------------------
+// A′: a completed HTTP response (statusCode >= 400) is the server's answer,
+// never a transport failure — even when its body or reason phrase happens to
+// carry 'socket hang up' / 'read ECONNRESET'. Only the transport may retry.
+// ---------------------------------------------------------------------------
+
+/**
+ * Single attempt shaped like the production REST helpers: an HTTP >= 400
+ * answer rejects with httpStatusError(res.statusCode, text, res.statusMessage).
+ */
+function statusRequest(url: string, method: string): Promise<any> {
+  return new Promise((resolve, reject) => {
+    const req = http.request(new URL(url), { agent: jsonAgentFor('http:'), method }, res => {
+      const chunks: Buffer[] = []
+      res.on('error', reject)
+      res.on('data', c => chunks.push(c))
+      res.on('end', () => {
+        const text = Buffer.concat(chunks).toString('utf8')
+
+        if ((res.statusCode || 500) >= 400) {
+          reject(httpStatusError(res.statusCode, text, res.statusMessage))
+
+          return
+        }
+
+        resolve(text ? JSON.parse(text) : null)
+      })
+    })
+
+    req.on('error', reject)
+    req.end()
+  })
+}
+
+type Stimulus = (req: http.IncomingMessage, res: http.ServerResponse) => void
+
+type Settled = { error: unknown; rejected: true } | { rejected: false; value: unknown }
+
+interface StatusRun {
+  attemptErrors: unknown[]
+  delays: number[]
+  hits: number
+  settled: Settled
+}
+
+/** Answer with `statusCode`, a raw `body` and, optionally, a custom reason phrase. */
+function answer(statusCode: number, body = '', reasonPhrase?: string): Stimulus {
+  return (_req, res) => {
+    if (reasonPhrase) {
+      res.statusMessage = reasonPhrase
+    }
+
+    res.statusCode = statusCode
+    res.end(body)
+  }
+}
+
+/**
+ * The FIRST request gets `stimulus`; every later one gets a 200 canary, so a
+ * retry is observable as a second hit that resolves `{ canary: true }`.
+ */
+async function runStatusStimulus(stimulus: Stimulus, method = 'GET'): Promise<StatusRun> {
+  let hits = 0
+  const delays: number[] = []
+  const attemptErrors: unknown[] = []
+
+  const server = http.createServer((req, res) => {
+    hits += 1
+    req.resume()
+
+    if (hits === 1) {
+      stimulus(req, res)
+
+      return
+    }
+
+    res.setHeader('content-type', 'application/json')
+    res.end(JSON.stringify({ canary: true }))
+  })
+
+  const base = await listen(server)
+
+  try {
+    const settled: Settled = await withRetry(
+      (state: any) => {
+        state.bodySent = true
+
+        return statusRequest(`${base}/api/a-prime`, method).catch(error => {
+          attemptErrors.push(error)
+
+          throw error
+        })
+      },
+      {
+        method,
+        delayFn: (attempt: number) => {
+          delays.push(attempt)
+
+          return Promise.resolve()
+        }
+      }
+    ).then(
+      value => ({ rejected: false as const, value }),
+      error => ({ error, rejected: true as const })
+    )
+
+    return { attemptErrors, delays, hits, settled }
+  } finally {
+    server.closeAllConnections()
+    server.close()
+  }
+}
+
+/** One hit, zero delays, and withRetry rethrows the very error the attempt produced. */
+function expectAnsweredOnce(run: StatusRun, statusCode: number, message: string) {
+  // Pre-A′ the keyword made this a retry: hits 2, delays [0], the canary resolved.
+  expect({ delays: run.delays, hits: run.hits, settled: run.settled }).toMatchObject({
+    delays: [],
+    hits: 1,
+    settled: { rejected: true }
+  })
+  expect(run.attemptErrors).toHaveLength(1)
+
+  const error: any = run.attemptErrors[0]
+
+  expect(run.settled.rejected && run.settled.error).toBe(error)
+  expect(error).toBeInstanceOf(Error)
+  expect(error.name).toBe('Error')
+  expect(error.statusCode).toBe(statusCode)
+  expect(error.message).toBe(message)
+}
+
+const STATUS_CODES = [400, 401, 403, 404, 429, 500, 502, 503, 504]
+const TRANSPORT_KEYWORDS = ['socket hang up', 'read ECONNRESET']
+
+describe('A′ status veto: an HTTP >= 400 answer is never retried as a transport failure', () => {
+  it('R1 GET 401 whose body says "socket hang up" rejects with the same error after one hit', async () => {
+    const run = await runStatusStimulus(answer(401, 'socket hang up'))
+
+    expectAnsweredOnce(run, 401, '401: socket hang up')
+  })
+
+  it('R2 GET 503 whose body says "read ECONNRESET" rejects with the same error after one hit', async () => {
+    const run = await runStatusStimulus(answer(503, 'read ECONNRESET'))
+
+    expectAnsweredOnce(run, 503, '503: read ECONNRESET')
+  })
+
+  it('R3 GET 401 with an empty body and reason phrase "socket hang up" is answered once', async () => {
+    const run = await runStatusStimulus(answer(401, '', 'socket hang up'))
+
+    expectAnsweredOnce(run, 401, '401: socket hang up')
+  })
+
+  it.each(STATUS_CODES.flatMap(statusCode => TRANSPORT_KEYWORDS.map(keyword => [statusCode, keyword] as const)))(
+    'R4 GET %i with body "%s" is answered once',
+    async (statusCode, keyword) => {
+      const run = await runStatusStimulus(answer(statusCode, keyword))
+
+      expectAnsweredOnce(run, statusCode, `${statusCode}: ${keyword}`)
+    }
+  )
+
+  it('R5 HEAD 401 with reason phrase "socket hang up" is answered once', async () => {
+    const run = await runStatusStimulus(answer(401, '', 'socket hang up'), 'HEAD')
+
+    expectAnsweredOnce(run, 401, '401: socket hang up')
+  })
+
+  it('P1 an httpStatusError is neither transient nor retried, whatever its text', () => {
+    const error = httpStatusError(401, 'socket hang up')
+
+    expect(isTransientTransportError(error)).toBe(false)
+    expect(shouldRetryRequest(error, 'GET', { bodySent: false })).toBe(false)
+  })
+
+  it('P2 the statusCode veto wins over a transient error.code on the same error', () => {
+    const error = httpStatusError(502, 'x')
+    error.code = 'ECONNRESET'
+
+    expect(isTransientTransportError(error)).toBe(false)
+  })
+
+  it('C1 control: a 200 resolves after one hit', async () => {
+    const run = await runStatusStimulus(answer(200, JSON.stringify({ stimulus: true })))
+
+    expect(run).toEqual({
+      attemptErrors: [],
+      delays: [],
+      hits: 1,
+      settled: { rejected: false, value: { stimulus: true } }
+    })
+  })
+
+  it('C2 control: a reset connection is still retried, reaching the canary (the driver does repeat)', async () => {
+    const run = await runStatusStimulus(req => req.socket.destroy())
+
+    expect(run.hits).toBe(2)
+    expect(run.delays).toEqual([0])
+    expect(run.settled).toEqual({ rejected: false, value: { canary: true } })
+    expect(run.attemptErrors).toHaveLength(1)
+    expect(isTransientTransportError(run.attemptErrors[0])).toBe(true)
+  })
+
+  it('C3 control: POST 401 with a keyword body is answered once', async () => {
+    const run = await runStatusStimulus(answer(401, 'socket hang up'), 'POST')
+
+    expectAnsweredOnce(run, 401, '401: socket hang up')
+  })
+
+  it('C4 control: transport errors without a statusCode stay transient', () => {
+    expect(isTransientTransportError(new Error('socket hang up'))).toBe(true)
+    expect(isTransientTransportError(errWithCode('ECONNRESET', 'read ECONNRESET'))).toBe(true)
+  })
+
+  it('C5 control: a statusCode below 400 does not veto a keyword', () => {
+    const error = httpStatusError(399, 'socket hang up')
+
+    expect(isTransientTransportError(error)).toBe(true)
+    expect(shouldRetryRequest(error, 'GET', { bodySent: false })).toBe(true)
+  })
+})
