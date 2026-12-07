@@ -110,6 +110,13 @@ function isTransientTransportError(error) {
     return false
   }
 
+  // A completed HTTP response is the server's answer, never a transport failure.
+  const status = readStatusCode(error)
+
+  if (Number.isInteger(status) && status >= 400) {
+    return false
+  }
+
   if (TRANSIENT_CODES.has(error.code)) {
     return true
   }
